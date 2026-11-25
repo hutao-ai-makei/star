@@ -1,30 +1,31 @@
 /**
- * 设置面板：左右两栏，支持分类切换与调整大小
+ * 设置面板：游戏列表、编辑表单与侧栏宽度调整
  */
 
 let settingsGames = [];
 let expandedGameId = null;
 let onSettingsClose = null; // 关闭回调，由 app.js 注册
 let dragSrcGameId = null;   // 正在拖拽的游戏 ID
+let lastFocusedEl = null;   // 打开面板前的焦点，关闭后归还
 
-let currentCategory = 'games';
 let sidebarWidth = 200;
 const SIDEBAR_MIN = 140;
 const SIDEBAR_MAX = 320;
 
 // === DOM 缓存 ===
 let panelEl, overlayEl, closeBtnEl, gameListPanelEl;
-let sidebarEl, resizerEl, contentEl;
+let sidebarEl, resizerEl;
 
 /**
  * 打开设置面板
  * @param {Array} games - 当前游戏列表
  * @param {Function} onClose - 关闭回调
  */
-async function openSettingsPanel(games, onClose) {
+function openSettingsPanel(games, onClose) {
   settingsGames = [...games];
   onSettingsClose = onClose;
   expandedGameId = null;
+  lastFocusedEl = document.activeElement;
 
   ensurePanelDOM();
   overlayEl.style.display = '';
@@ -34,63 +35,45 @@ async function openSettingsPanel(games, onClose) {
 
   loadSettingsState();
   applySidebarWidth();
-  renderSidebar();
-  switchCategory(currentCategory);
+  renderSettingsGames();
+
+  // 键盘用户进入面板后直接落在关闭按钮上
+  if (closeBtnEl) closeBtnEl.focus();
 }
 
 function closeSettingsPanel() {
   if (panelEl) panelEl.classList.remove('open');
   if (onSettingsClose) onSettingsClose();
   setTimeout(() => {
+    // 300ms 内重新打开时不要把它再隐藏掉
+    if (panelEl && panelEl.classList.contains('open')) return;
     if (overlayEl) overlayEl.style.display = 'none';
     if (panelEl) panelEl.style.display = 'none';
+
+    // 焦点归还到打开面板前的元素
+    if (lastFocusedEl && lastFocusedEl.isConnected) lastFocusedEl.focus();
+    lastFocusedEl = null;
   }, 300);
 }
 
 function loadSettingsState() {
   try {
     const saved = JSON.parse(localStorage.getItem('star-settings-state') || '{}');
-    if (saved.category === 'games') {
-      currentCategory = saved.category;
-    }
     if (typeof saved.sidebarWidth === 'number') {
       sidebarWidth = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, saved.sidebarWidth));
     }
-  } catch (_) {}
+  } catch (_) { /* 忽略损坏的本地状态 */ }
 }
 
 function saveSettingsState() {
   try {
-    localStorage.setItem('star-settings-state', JSON.stringify({
-      category: currentCategory,
-      sidebarWidth,
-    }));
-  } catch (_) {}
+    localStorage.setItem('star-settings-state', JSON.stringify({ sidebarWidth }));
+  } catch (_) { /* 忽略写入失败 */ }
 }
 
 function applySidebarWidth() {
   if (sidebarEl) {
     sidebarEl.style.width = `${sidebarWidth}px`;
-  }
-}
-
-function renderSidebar() {
-  if (!sidebarEl) return;
-
-  sidebarEl.querySelectorAll('.settings-category').forEach(el => {
-    el.classList.toggle('active', el.dataset.category === currentCategory);
-  });
-}
-
-function switchCategory(category) {
-  currentCategory = category;
-  saveSettingsState();
-  renderSidebar();
-
-  if (gameListPanelEl) gameListPanelEl.style.display = category === 'games' ? '' : 'none';
-
-  if (category === 'games') {
-    renderSettingsGames();
   }
 }
 
@@ -129,17 +112,11 @@ function ensurePanelDOM() {
   gameListPanelEl = document.getElementById('settings-game-list');
   sidebarEl = document.getElementById('settings-sidebar');
   resizerEl = document.getElementById('settings-resizer');
-  contentEl = document.getElementById('settings-content');
 
   overlayEl.addEventListener('click', closeSettingsPanel);
   closeBtnEl.addEventListener('click', closeSettingsPanel);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && panelEl.style.display !== 'none') closeSettingsPanel();
-  });
-
-  sidebarEl.addEventListener('click', (e) => {
-    const cat = e.target.closest('.settings-category')?.dataset.category;
-    if (cat) switchCategory(cat);
   });
 
   initResizer();
@@ -164,9 +141,9 @@ function renderSettingsGames() {
     const cover = document.createElement('div');
     cover.className = 'settings-game-cover';
     if (game.coverPath) {
-      cover.style.backgroundImage = `url(file:///${game.coverPath.replace(/\\/g, '/')})`;
+      cover.style.backgroundImage = cssFileUrl(game.coverPath);
     } else if (game.iconPath) {
-      cover.style.backgroundImage = `url(file:///${game.iconPath.replace(/\\/g, '/')})`;
+      cover.style.backgroundImage = cssFileUrl(game.iconPath);
     } else {
       cover.textContent = '🎮';
       cover.style.display = 'flex';
@@ -193,8 +170,8 @@ function renderSettingsGames() {
     const actions = document.createElement('div');
     actions.className = 'settings-game-actions';
     actions.innerHTML = `
-      <button class="s-quick-btn" data-act="cover" title="更换封面图（16:9）" aria-label="更换 ${escapeHTML(game.name)} 封面">🖼</button>
-      <button class="s-quick-btn" data-act="icon" title="重新提取 exe 图标" aria-label="重新提取 ${escapeHTML(game.name)} 图标">⟳</button>
+      <button class="s-quick-btn" data-act="cover" title="更换封面图（16:9）" aria-label="更换 ${escapeAttr(game.name)} 封面">🖼</button>
+      <button class="s-quick-btn" data-act="icon" title="重新提取 exe 图标" aria-label="重新提取 ${escapeAttr(game.name)} 图标">⟳</button>
       <span class="settings-expand-hint">编辑 ▸</span>
     `;
 
@@ -213,23 +190,31 @@ function renderSettingsGames() {
     // 快捷按钮：更换封面 / 重新提取 exe 图标
     actions.querySelector('[data-act="cover"]').addEventListener('click', async (e) => {
       e.stopPropagation();
-      const p = await window.electronAPI.selectBackgroundFile();
-      if (!p) return;
-      await window.electronAPI.updateGame(game.id, { backgroundPath: p });
-      const idx = settingsGames.findIndex(g => g.id === game.id);
-      if (idx !== -1) settingsGames[idx].backgroundPath = p;
-      renderSettingsGames();
+      try {
+        const p = await window.electronAPI.selectBackgroundFile();
+        if (!p) return;
+        await window.electronAPI.updateGame(game.id, { backgroundPath: p });
+        const idx = settingsGames.findIndex(g => g.id === game.id);
+        if (idx !== -1) settingsGames[idx].backgroundPath = p;
+        renderSettingsGames();
+      } catch (err) {
+        alert('更换封面失败：' + err.message);
+      }
     });
     actions.querySelector('[data-act="icon"]').addEventListener('click', async (e) => {
       e.stopPropagation();
-      const iconPath = await window.electronAPI.extractExeIcon(game.id, game.exePath);
-      if (iconPath) {
+      try {
+        const iconPath = await window.electronAPI.extractExeIcon(game.id, game.exePath);
+        if (!iconPath) {
+          alert('图标提取失败');
+          return;
+        }
         await window.electronAPI.updateGame(game.id, { iconPath });
         const idx = settingsGames.findIndex(g => g.id === game.id);
         if (idx !== -1) settingsGames[idx].iconPath = iconPath;
         renderSettingsGames();
-      } else {
-        alert('图标提取失败');
+      } catch (err) {
+        alert('图标提取失败：' + err.message);
       }
     });
 
@@ -327,7 +312,12 @@ async function handleDrop(e) {
   // 更新本地状态和服务器
   settingsGames = games;
   const orderedIds = games.map(g => g.id);
-  await window.electronAPI.reorderGames(orderedIds);
+
+  try {
+    await window.electronAPI.reorderGames(orderedIds);
+  } catch (err) {
+    alert('保存排序失败：' + err.message);
+  }
 
   renderSettingsGames();
 }
@@ -345,7 +335,12 @@ function handleDragEnd(e) {
   dragSrcGameId = null;
 }
 
-// === 编辑表单（精简版：仅名称、exe路径、封面） ===
+// === 编辑表单（名称、exe、安装目录、封面/背景/视频/媒体目录） ===
+function formatAddedAt(isoString) {
+  const date = new Date(isoString);
+  return Number.isNaN(date.getTime()) ? '未知' : date.toLocaleDateString('zh-CN');
+}
+
 function buildEditFormHTML(game) {
   return `
     <div class="settings-edit-form">
@@ -362,7 +357,7 @@ function buildEditFormHTML(game) {
         </div>
       </div>
       <div class="settings-field">
-        <label>游戏安装目录（更新会安装到此目录）</label>
+        <label>安装目录（用于"打开目录"按钮）</label>
         <div class="settings-path-row">
           <input type="text" id="edit-install-dir-${game.id}" value="${escapeAttr(game.installDir || '')}" class="settings-input" readonly placeholder="未设置">
           <button class="settings-browse-btn" data-target="install-dir-${game.id}">浏览</button>
@@ -400,7 +395,7 @@ function buildEditFormHTML(game) {
       <div class="settings-field">
         <label>游戏信息</label>
         <div class="settings-stats">
-          <span>添加于 ${new Date(game.addedAt).toLocaleDateString('zh-CN')}</span>
+          <span>添加于 ${formatAddedAt(game.addedAt)}</span>
           <span>总游玩时长 ${formatPlayTime(game.totalPlayTime) || '无'}</span>
           <span>上次游玩 ${formatLastPlayed(game.lastPlayedAt)}</span>
         </div>
@@ -419,24 +414,34 @@ function bindEditEvents(gameId) {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const field = btn.dataset.target;
-      if (field.startsWith('exe-')) {
-        const path = await window.electronAPI.selectExeFile();
-        if (path) document.getElementById(`edit-exe-${gameId}`).value = path;
-      } else if (field.startsWith('install-dir-')) {
-        const path = await window.electronAPI.selectFolder();
-        if (path) document.getElementById(`edit-install-dir-${gameId}`).value = path;
-      } else if (field.startsWith('cover-')) {
-        const path = await window.electronAPI.selectCoverFile();
-        if (path) document.getElementById(`edit-cover-${gameId}`).value = path;
-      } else if (field.startsWith('bg-')) {
-        const path = await window.electronAPI.selectBackgroundFile();
-        if (path) document.getElementById(`edit-bg-${gameId}`).value = path;
-      } else if (field.startsWith('video-')) {
-        const path = await window.electronAPI.selectVideoFile();
-        if (path) document.getElementById(`edit-video-${gameId}`).value = path;
-      } else if (field.startsWith('media-')) {
-        const path = await window.electronAPI.selectMediaDir();
-        if (path) document.getElementById(`edit-media-${gameId}`).value = path;
+
+      try {
+        if (field.startsWith('exe-')) {
+          const path = await window.electronAPI.selectExeFile();
+          if (path) {
+            document.getElementById(`edit-exe-${gameId}`).value = path;
+            // 清空安装目录，让主进程按新 exe 重新推断
+            const installDirEl = document.getElementById(`edit-install-dir-${gameId}`);
+            if (installDirEl) installDirEl.value = '';
+          }
+        } else if (field.startsWith('install-dir-')) {
+          const path = await window.electronAPI.selectFolder();
+          if (path) document.getElementById(`edit-install-dir-${gameId}`).value = path;
+        } else if (field.startsWith('cover-')) {
+          const path = await window.electronAPI.selectCoverFile();
+          if (path) document.getElementById(`edit-cover-${gameId}`).value = path;
+        } else if (field.startsWith('bg-')) {
+          const path = await window.electronAPI.selectBackgroundFile();
+          if (path) document.getElementById(`edit-bg-${gameId}`).value = path;
+        } else if (field.startsWith('video-')) {
+          const path = await window.electronAPI.selectVideoFile();
+          if (path) document.getElementById(`edit-video-${gameId}`).value = path;
+        } else if (field.startsWith('media-')) {
+          const path = await window.electronAPI.selectMediaDir();
+          if (path) document.getElementById(`edit-media-${gameId}`).value = path;
+        }
+      } catch (err) {
+        alert('选择路径失败：' + err.message);
       }
     });
   });
@@ -449,16 +454,26 @@ function bindEditEvents(gameId) {
       const exePath = btn.dataset.exePath;
       btn.textContent = '提取中...';
       btn.disabled = true;
-      const iconPath = await window.electronAPI.extractExeIcon(id, exePath);
-      btn.disabled = false;
-      btn.textContent = iconPath ? '✓ 已提取' : '提取失败';
-      if (iconPath) {
-        await window.electronAPI.updateGame(id, { iconPath });
-        const idx = settingsGames.findIndex(g => g.id === id);
-        if (idx !== -1) settingsGames[idx].iconPath = iconPath;
-        renderSettingsGames();
+
+      try {
+        const iconPath = await window.electronAPI.extractExeIcon(id, exePath);
+        btn.textContent = iconPath ? '✓ 已提取' : '提取失败';
+        if (iconPath) {
+          await window.electronAPI.updateGame(id, { iconPath });
+          const idx = settingsGames.findIndex(g => g.id === id);
+          if (idx !== -1) settingsGames[idx].iconPath = iconPath;
+          renderSettingsGames();
+        }
+      } catch (err) {
+        btn.textContent = '提取失败';
+        console.error('提取图标失败：', err);
+      } finally {
+        btn.disabled = false;
+        // 成功提取会触发重新渲染，此时旧按钮已脱离文档，无需再改文案
+        if (btn.isConnected) {
+          setTimeout(() => { btn.textContent = '提取图标'; }, 2000);
+        }
       }
-      setTimeout(() => { btn.textContent = '提取图标'; }, 2000);
     });
   });
 
@@ -466,30 +481,37 @@ function bindEditEvents(gameId) {
   document.querySelectorAll(`.settings-scan-btn`).forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const folderPath = await window.electronAPI.selectFolder();
-      if (!folderPath) return;
 
-      const result = await window.electronAPI.scanFolderExe(folderPath);
-      if (result.error) {
-        alert('扫描失败：' + result.error);
-        return;
+      try {
+        const folderPath = await window.electronAPI.selectFolder();
+        if (!folderPath) return;
+
+        const result = await window.electronAPI.scanFolderExe(folderPath);
+        if (result.error) {
+          alert('扫描失败：' + result.error);
+          return;
+        }
+
+        const exes = result.exes || [];
+        if (exes.length === 0) {
+          alert('未在文件夹中找到 .exe 文件');
+          return;
+        }
+
+        let exePath;
+        if (exes.length === 1) {
+          exePath = exes[0];
+        } else {
+          exePath = await showExePickerDialog(exes);
+          if (!exePath) return;
+        }
+
+        document.getElementById(`edit-exe-${gameId}`).value = exePath;
+        const installDirEl = document.getElementById(`edit-install-dir-${gameId}`);
+        if (installDirEl) installDirEl.value = '';
+      } catch (err) {
+        alert('扫描失败：' + err.message);
       }
-
-      const exes = result.exes || [];
-      if (exes.length === 0) {
-        alert('未在文件夹中找到 .exe 文件');
-        return;
-      }
-
-      let exePath;
-      if (exes.length === 1) {
-        exePath = exes[0];
-      } else {
-        exePath = await showExePickerDialog(exes);
-        if (!exePath) return;
-      }
-
-      document.getElementById(`edit-exe-${gameId}`).value = exePath;
     });
   });
 
@@ -530,11 +552,18 @@ async function saveGameEdit(gameId) {
   if (videoEl) updates.videoPath = videoEl.value.trim();
   if (mediaEl) updates.mediaDir = mediaEl.value.trim();
 
-  await window.electronAPI.updateGame(gameId, updates);
+  let savedGame = null;
+  try {
+    savedGame = await window.electronAPI.updateGame(gameId, updates);
+  } catch (err) {
+    alert('保存失败：' + err.message);
+    return;
+  }
 
   const idx = settingsGames.findIndex(g => g.id === gameId);
   if (idx !== -1) {
-    settingsGames[idx] = { ...settingsGames[idx], ...updates };
+    // 优先用主进程返回值（可能补全了 installDir 等推断字段）
+    settingsGames[idx] = savedGame || { ...settingsGames[idx], ...updates };
   }
 
   expandedGameId = null;
@@ -549,7 +578,13 @@ async function deleteGame(gameId) {
   const confirmed = confirm(`确认删除游戏「${game.name}」？\n\n这将移除该游戏的所有数据（不会删除游戏文件本身）。`);
   if (!confirmed) return;
 
-  await window.electronAPI.removeGame(gameId);
+  try {
+    await window.electronAPI.removeGame(gameId);
+  } catch (err) {
+    alert('删除失败：' + err.message);
+    return;
+  }
+
   settingsGames = settingsGames.filter(g => g.id !== gameId);
   expandedGameId = null;
   renderSettingsGames();
@@ -557,15 +592,4 @@ async function deleteGame(gameId) {
   if (!settingsGames.length) {
     setTimeout(() => closeSettingsPanel(), 400);
   }
-}
-
-// === 工具函数 ===
-function escapeHTML(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
-
-function escapeAttr(str) {
-  return str.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

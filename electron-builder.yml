@@ -3,9 +3,10 @@ productName: Star Launcher
 directories:
   output: dist
   buildResources: resources
+asar: true
 files:
   - src/**/*
-  - node_modules/**/*
+  - resources/**/*
   - package.json
 win:
   target:

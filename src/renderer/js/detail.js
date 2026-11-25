@@ -7,16 +7,17 @@ async function renderDetail(game) {
   const enEl = document.getElementById('game-name-en');
   const lastEl = document.getElementById('meta-last');
   const hoursEl = document.getElementById('meta-hours');
-  const chip = document.getElementById('status-chip');
-  const chipText = document.getElementById('status-text');
 
   if (!game) {
     nameEl.textContent = '';
     enEl.textContent = '';
     lastEl.textContent = '从未游玩';
     hoursEl.textContent = '尚未游玩';
-    chipText.textContent = '未安装';
-    await setBackground(null);
+    try {
+      await setBackground(null);
+    } catch (err) {
+      console.error('重置背景失败：', err);
+    }
     return;
   }
 
@@ -24,10 +25,16 @@ async function renderDetail(game) {
   enEl.textContent = game.enName || '';   // 数据中暂无英文名，留空则自动隐藏
   lastEl.textContent = formatLastPlayed(game.lastPlayedAt);
   hoursEl.textContent = formatPlayTime(game.totalPlayTime) || '尚未游玩';
-  chipText.textContent = '已安装';
 
   // 右侧主背景：mediaDir > videoPath > backgroundPath > 默认渐变
-  await setBackground(game);
+  try {
+    await setBackground(game);
+  } catch (err) {
+    console.error('设置背景失败：', err);
+    const area = document.getElementById('cover-area');
+    area.style.backgroundImage = '';
+    area.style.background = 'linear-gradient(135deg, #2D1B69 0%, #1a3a5c 40%, #0d2137 100%)';
+  }
 }
 
 // === 媒体轮播状态 ===
@@ -44,6 +51,10 @@ async function setBackground(game) {
   const version = ++bgVersion;
   const area = document.getElementById('cover-area');
 
+  // 每次切换游戏都重置轮播状态，避免上一个游戏的媒体残留
+  mediaFiles = [];
+  mediaIndex = 0;
+
   removeBgVideo();
 
   area.style.backgroundImage = '';
@@ -56,8 +67,6 @@ async function setBackground(game) {
   renderMediaDots();
 
   if (!game) {
-    mediaFiles = [];
-    mediaIndex = 0;
     area.style.background = 'linear-gradient(135deg, #2D1B69 0%, #1a3a5c 40%, #0d2137 100%)';
     return;
   }
@@ -87,8 +96,7 @@ async function setBackground(game) {
 
   // 3. 单图片
   if (game.backgroundPath) {
-    const bgUrl = game.backgroundPath.replace(/\\/g, '/');
-    area.style.backgroundImage = `url(file:///${bgUrl})`;
+    area.style.backgroundImage = cssFileUrl(game.backgroundPath);
     return;
   }
 
@@ -112,23 +120,35 @@ function showMediaFile(file) {
   if (file.type === 'video') {
     insertBgVideo(file.path);
   } else {
-    const url = file.path.replace(/\\/g, '/');
-    area.style.backgroundImage = `url(file:///${url})`;
+    area.style.backgroundImage = cssFileUrl(file.path);
   }
   renderMediaDots();
 }
 
-/** 渲染媒体指示点 */
+/** 渲染媒体指示点（数量不变时只更新 active，避免每次切换都重建 DOM） */
 function renderMediaDots() {
   const dotsEl = document.getElementById('media-dots');
   if (!dotsEl) return;
-  dotsEl.innerHTML = '';
-  if (!mediaFiles.length || mediaFiles.length < 2) return;
-  mediaFiles.forEach((_, i) => {
-    const d = document.createElement('span');
-    d.className = 'dot' + (i === mediaIndex ? ' active' : '');
-    d.addEventListener('click', () => { mediaIndex = i; showMediaFile(mediaFiles[i]); });
-    dotsEl.appendChild(d);
+
+  if (!mediaFiles.length || mediaFiles.length < 2) {
+    if (dotsEl.childElementCount) dotsEl.innerHTML = '';
+    return;
+  }
+
+  if (dotsEl.childElementCount !== mediaFiles.length) {
+    dotsEl.innerHTML = '';
+    mediaFiles.forEach((_, i) => {
+      const dot = document.createElement('button');
+      dot.type = 'button';
+      dot.className = 'dot';
+      dot.setAttribute('aria-label', `第 ${i + 1} 张背景`);
+      dot.addEventListener('click', () => { mediaIndex = i; showMediaFile(mediaFiles[i]); });
+      dotsEl.appendChild(dot);
+    });
+  }
+
+  Array.from(dotsEl.children).forEach((dot, i) => {
+    dot.classList.toggle('active', i === mediaIndex);
   });
 }
 
@@ -146,10 +166,9 @@ function nextMedia() {
 
 function insertBgVideo(videoPath) {
   const area = document.getElementById('cover-area');
-  const videoUrl = videoPath.replace(/\\/g, '/');
   const video = document.createElement('video');
   video.className = 'bg-video';
-  video.src = 'file:///' + videoUrl;
+  video.src = toFileUrl(videoPath);
   video.autoplay = true;
   video.loop = true;
   video.muted = true;
@@ -195,7 +214,7 @@ document.addEventListener('DOMContentLoaded', bindMediaArrows);
 
 document.addEventListener('keydown', (e) => {
   if (!mediaFiles.length) return;
-  if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+  if (isSettingsPanelOpen() || isTypingTarget(document.activeElement)) return;
   if (e.key === 'ArrowLeft') prevMedia();
   else if (e.key === 'ArrowRight') nextMedia();
 });

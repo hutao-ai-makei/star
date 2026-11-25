@@ -3,12 +3,24 @@
   "version": "1.2.3",
   "description": "第三方游戏启动器 - 极简玻璃拟态风格",
   "main": "src/main/index.js",
+  "author": "Star Launcher contributors",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hutao-ai-makei/star.git"
+  },
+  "homepage": "https://github.com/hutao-ai-makei/star#readme",
+  "bugs": {
+    "url": "https://github.com/hutao-ai-makei/star/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder"
+    "build": "electron-builder",
+    "test": "node test/path-utils.test.js && node test/store.test.js"
   },
-  "author": "",
-  "license": "MIT",
   "devDependencies": {
     "electron": "^22.0.0",
     "electron-builder": "^24.0.0"

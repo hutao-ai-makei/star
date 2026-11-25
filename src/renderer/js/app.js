@@ -2,64 +2,124 @@
 let games = [];
 let selectedGameId = null;
 
+// 正在运行的游戏 id 集合（由主进程事件维护，切换游戏时按选中项渲染按钮）
+const runningIds = new Set();
+let launching = false;
+let stopping = false;
+
+// 渲染层兜底日志：异常不再完全静默
+window.addEventListener('error', (event) => {
+  console.error('[renderer] error:', event.error || event.message);
+});
+window.addEventListener('unhandledrejection', (event) => {
+  console.error('[renderer] unhandledRejection:', event.reason);
+});
+
 // === DOM refs ===
 const gameListEl = document.getElementById('game-list');
-const gameNameEl = document.getElementById('game-name');
-const metaLastEl = document.getElementById('meta-last');
-const metaHoursEl = document.getElementById('meta-hours');
-const statusTextEl = document.getElementById('status-text');
 const launchBtn = document.getElementById('launch-btn');
 const launchIcon = document.getElementById('launch-icon');
 const launchText = document.getElementById('launch-text');
 const addGameBtn = document.getElementById('add-game-btn');
 const emptyStateEl = document.getElementById('empty-state');
-const coverArea = document.getElementById('cover-area');
+const statusTextEl = document.getElementById('status-text');
 
 // === Init ===
 async function init() {
-  await loadGames();
+  // 先绑定窗口控制，保证加载失败时窗口仍可关闭
   bindWindowControls();
   bindKeyboard();
   bindLaunchButton();
   bindAddButton();
-  bindGameEvents();
   bindActionButtons();
+  bindGameEvents();
+
+  let loadFailed = false;
+  try {
+    await loadGames();
+  } catch (err) {
+    loadFailed = true;
+    console.error('加载游戏库失败：', err);
+    alert('加载游戏库失败：' + err.message);
+  }
+
+  syncLaunchBtn();
+  if (loadFailed) statusTextEl.textContent = '加载失败';
 }
 
 async function loadGames() {
   games = await window.electronAPI.getGames();
+
+  if (selectedGameId && !games.some(game => game.id === selectedGameId)) {
+    selectedGameId = null;
+  }
+  if (!selectedGameId) {
+    selectedGameId = games.length > 0 ? games[0].id : null;
+  }
+
   renderAll();
+}
+
+async function refreshFromStore() {
+  try {
+    await loadGames();
+  } catch (err) {
+    console.error('刷新游戏库失败：', err);
+  }
 }
 
 function renderAll() {
   if (games.length === 0) {
     gameListEl.innerHTML = '';
-    gameNameEl.textContent = '';
-    metaLastEl.textContent = '从未游玩';
-    metaHoursEl.textContent = '尚未游玩';
-    statusTextEl.textContent = '未安装';
-    coverArea.style.backgroundImage = '';
-    coverArea.style.background = 'linear-gradient(135deg, #2D1B69 0%, #1a3a5c 40%, #0d2137 100%)';
     launchBtn.style.display = 'none';
     emptyStateEl.style.display = '';
+    statusTextEl.textContent = '未安装';
+    // 统一走 renderDetail(null)，同时清理背景视频、媒体轮播与文字
+    renderDetail(null).catch(err => console.error('重置详情失败：', err));
     return;
   }
 
   emptyStateEl.style.display = 'none';
   launchBtn.style.display = '';
 
-  if (!selectedGameId || !games.find(g => g.id === selectedGameId)) {
+  if (!selectedGameId || !games.find(game => game.id === selectedGameId)) {
     selectedGameId = games[0].id;
   }
 
+  const selectedGame = games.find(game => game.id === selectedGameId);
   renderLibrary(gameListEl, games, selectedGameId, onGameSelect);
-  renderDetail(games.find(g => g.id === selectedGameId));
+  renderDetail(selectedGame).catch(err => console.error('渲染详情失败：', err));
+  syncLaunchBtn();
 }
 
 function onGameSelect(id) {
   selectedGameId = id;
+
+  const selectedGame = games.find(game => game.id === id);
   renderLibrary(gameListEl, games, selectedGameId, onGameSelect);
-  renderDetail(games.find(g => g.id === selectedGameId));
+  renderDetail(selectedGame).catch(err => console.error('渲染详情失败：', err));
+  syncLaunchBtn();
+}
+
+/**
+ * 根据选中游戏的运行状态同步启动按钮。
+ */
+function syncLaunchBtn() {
+  const selectedGame = games.find(game => game.id === selectedGameId);
+  const isRunning = !!selectedGame && runningIds.has(selectedGame.id);
+
+  if (launching) {
+    launchText.textContent = '启动中…';
+  } else if (stopping) {
+    launchText.textContent = '停止中…';
+  } else {
+    launchText.textContent = isRunning ? '停止' : '启动游戏';
+  }
+
+  launchIcon.textContent = isRunning ? '■' : '▶';
+  launchBtn.classList.toggle('running', isRunning);
+  launchBtn.disabled = !selectedGame || launching || stopping;
+  statusTextEl.textContent = !selectedGame ? '未安装' : (isRunning ? '运行中' : '已安装');
 }
 
 function bindWindowControls() {
@@ -71,20 +131,28 @@ function bindWindowControls() {
 function bindKeyboard() {
   document.addEventListener('keydown', (e) => {
     if (!games.length) return;
-    const idx = games.findIndex(g => g.id === selectedGameId);
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      const next = e.key === 'ArrowDown'
-        ? (idx + 1) % games.length
-        : (idx - 1 + games.length) % games.length;
-      onGameSelect(games[next].id);
-    }
+    if (isSettingsPanelOpen() || isTypingTarget(document.activeElement)) return;
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+
+    e.preventDefault();
+    const idx = games.findIndex(game => game.id === selectedGameId);
+    const next = e.key === 'ArrowDown'
+      ? (idx + 1) % games.length
+      : (idx - 1 + games.length) % games.length;
+    onGameSelect(games[next].id);
   });
 }
 
 function bindLaunchButton() {
-  launchBtn.addEventListener('click', () => {
-    if (selectedGameId) doLaunch(selectedGameId);
+  launchBtn.addEventListener('click', async () => {
+    if (!selectedGameId || launching || stopping) return;
+
+    if (runningIds.has(selectedGameId)) {
+      await stopSelectedGame(selectedGameId);
+      return;
+    }
+
+    await doLaunch(selectedGameId);
   });
 }
 
@@ -94,21 +162,27 @@ function bindLaunchButton() {
 function bindActionButtons() {
   const detailBtn = document.getElementById('detail-btn');
   const folderBtn = document.getElementById('folder-btn');
+
   if (detailBtn) {
     detailBtn.addEventListener('click', () => {
-      openSettingsPanel(games, async () => {
-        games = await window.electronAPI.getGames();
-        selectedGameId = games.length > 0 ? games[0].id : null;
-        renderAll();
-      });
+      openSettingsPanel(games, refreshFromStore);
     });
   }
+
   if (folderBtn) {
     folderBtn.addEventListener('click', async () => {
-      const game = games.find(g => g.id === selectedGameId);
+      const game = games.find(item => item.id === selectedGameId);
       if (!game || !game.exePath) return;
+
       const dir = game.installDir || game.exePath.split(/[\\/]/).slice(0, -1).join('\\');
-      await window.electronAPI.openPath(dir);
+      try {
+        const result = await window.electronAPI.openPath(dir);
+        if (!result || result.error) {
+          alert('打开目录失败：' + ((result && result.error) || '未知错误'));
+        }
+      } catch (err) {
+        alert('打开目录失败：' + err.message);
+      }
     });
   }
 }
@@ -117,9 +191,51 @@ function bindActionButtons() {
  * 启动游戏
  */
 async function doLaunch(gameId) {
-  const result = await window.electronAPI.launchGame(gameId);
-  if (!result.success) {
-    alert('启动失败：' + (result.error || '未知错误'));
+  launching = true;
+  syncLaunchBtn();
+
+  try {
+    const result = await window.electronAPI.launchGame(gameId);
+    if (result && result.success) {
+      runningIds.add(gameId);
+    } else {
+      alert('启动失败：' + ((result && result.error) || '未知错误'));
+    }
+  } catch (err) {
+    alert('启动失败：' + err.message);
+  } finally {
+    launching = false;
+    syncLaunchBtn();
+  }
+}
+
+/**
+ * 停止游戏（成功后由 game-exited 事件复位按钮）
+ */
+async function stopSelectedGame(gameId) {
+  stopping = true;
+  syncLaunchBtn();
+
+  try {
+    const result = await window.electronAPI.stopGame(gameId);
+    if (!result || !result.success) {
+      stopping = false;
+      alert('停止失败：' + ((result && result.error) || '未知错误'));
+    } else {
+      // 兜底：万一 game-exited 事件丢失，10 秒后恢复按钮，允许重试
+      setTimeout(() => {
+        if (runningIds.has(gameId)) {
+          stopping = false;
+          syncLaunchBtn();
+        }
+      }, 10000);
+    }
+  } catch (err) {
+    stopping = false;
+    alert('停止失败：' + err.message);
+  } finally {
+    if (!runningIds.has(gameId)) stopping = false;
+    syncLaunchBtn();
   }
 }
 
@@ -128,26 +244,27 @@ function bindAddButton() {
 
   const settingsBtn = document.getElementById('settings-btn');
   settingsBtn.addEventListener('click', () => {
-    openSettingsPanel(games, async () => {
-      games = await window.electronAPI.getGames();
-      selectedGameId = games.length > 0 ? games[0].id : null;
-      renderAll();
-    });
+    openSettingsPanel(games, refreshFromStore);
   });
 }
 
 function bindGameEvents() {
-  window.electronAPI.onGameRunning(() => {
-    launchIcon.textContent = '■';
-    launchText.textContent = '停止';
-    launchBtn.classList.add('running');
+  window.electronAPI.onGameRunning(({ id }) => {
+    runningIds.add(id);
+    if (id === selectedGameId) stopping = false;
+    syncLaunchBtn();
   });
 
-  window.electronAPI.onGameExited(async () => {
-    launchIcon.textContent = '▶';
-    launchText.textContent = '启动游戏';
-    launchBtn.classList.remove('running');
-    await loadGames();
+  window.electronAPI.onGameExited(async ({ id }) => {
+    runningIds.delete(id);
+    if (id === selectedGameId) stopping = false;
+    syncLaunchBtn();
+
+    try {
+      await loadGames();
+    } catch (err) {
+      console.error('游戏退出后刷新失败：', err);
+    }
   });
 }
 

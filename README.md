@@ -1,48 +1,44 @@
 # Star Launcher
 
-第三方游戏启动器 —— 极简玻璃拟态风格。
+第三方游戏启动器 —— 极简玻璃拟态风格。用于管理本机已安装的游戏：添加游戏、抓取 exe 图标、设置封面/背景视频、一键启动并记录游玩时长。
 
-一个本地游戏库管理器：添加游戏、自动抓取 exe 图标、设置封面/背景、一键启动，并内置完整的游戏更新系统（断点续传、增量更新、备份回滚、预下载）。
+> 当前版本是**本地游戏库管理器**，不包含游戏下载 / 自动更新功能，也不联网。
 
 ## 功能特性
 
-- **游戏库管理**：添加 / 删除 / 拖拽排序，侧边栏图标优先用 exe 提取的图标
-- **沉浸式封面区**：16:9 封面图 / 背景视频，状态徽章 + 上次游玩 / 总时长
-- **游戏启动**：一键启动，自动监控进程，记录游玩时长
-- **更新系统**
-  - 断点续传下载（HTTP Range）+ 指数退避重试 + 令牌桶限速 + 并发控制
-  - SHA256 / MD5 校验，完整包 / 增量包
-  - 安装前自动备份，失败自动回滚，保留最近 3 份备份
-  - 预下载（版本上线前提前拉取）
-  - 暂停 / 继续 / 取消 / 回滚
-- **玻璃拟态 UI**：侧边栏导航、Hero 封面区、浮层更新卡片、右侧滑出设置面板
-- **无障碍**：键盘上下切换游戏、Esc 关闭设置、`prefers-reduced-motion` 降级
+- **游戏库管理**：选择文件夹自动扫描 `.exe`（顶层 + 一层子目录），多 exe 时弹窗选择；支持重命名、删除、拖拽排序
+- **图标与封面**：从 exe 提取图标；支持自定义图标、16:9 封面图、背景视频、媒体目录轮播
+- **游戏启动**：直接启动 `.exe`（失败时回退 ShellExecute），监控进程退出，累计游玩时长
+- **停止游戏**：按本次跟踪到的 PID 结束游戏进程树（PID 缺失时才回退镜像名）
+- **沉浸式 UI**：无边框窗口、玻璃拟态、Hero 封面区、右侧滑出设置面板
+- **键盘可用**：↑/↓ 切换游戏，←/→ 切换背景媒体，Esc 关闭设置/弹窗
+- **数据安全**：原子写入、`.bak` 备份、损坏文件自动隔离恢复
 
 ## 技术栈
 
-- Electron 22
-- 原生 JavaScript（无前端框架）
+- Electron 22（Chromium 108 / Node 16）
+- 原生 JavaScript（无前端框架、无打包器）
 - CSS 玻璃拟态 + 设计令牌
-- electron-builder（打包 portable exe / zip）
+- electron-builder（Windows portable exe / zip）
 
 ## 项目结构
 
 ```
 src/
 ├── main/                  # 主进程
-│   ├── index.js           # 入口、IPC handlers、窗口管理
-│   ├── store.js           # 数据持久化（library.json）
-│   ├── game-launcher.js   # 游戏启动与进程监控
-│   ├── download-engine.js # 断点续传下载引擎（重试/限速/并发/校验）
-│   ├── install-manager.js # 安装 / 备份 / 回滚
-│   ├── update-checker.js  # 版本检查（语义化版本比较）
-│   └── update-task.js     # 更新任务状态机
+│   ├── index.js           # 入口、窗口、IPC handlers、单实例
+│   ├── store.js           # 数据持久化（JSON，原子写 + 备份）
+│   ├── path-utils.js      # 安装目录推断（可单测）
+│   └── game-launcher.js   # 游戏启动 / 停止 / 进程监控 / 时长统计
 ├── preload/
 │   └── preload.js         # contextBridge 暴露面（sandbox）
 └── renderer/              # 渲染层
     ├── index.html
-    ├── css/               # style.css + glass.css
-    └── js/                # app / library / detail / settings / update-panel / add-game / util
+    ├── css/               # style.css（布局/令牌） + glass.css（Hero 玻璃质感）
+    └── js/                # util / library / detail / add-game / settings / app
+test/
+├── path-utils.test.js      # 安装目录推断
+└── store.test.js           # 持久化：增删改、时长、损坏恢复、排序
 ```
 
 ## 快速开始
@@ -52,28 +48,48 @@ npm install
 npm start
 ```
 
+> 部分 Windows 环境（尤其是升级过 Electron 缓存或使用漫游配置时）可能报
+> `Unable to move the cache: 拒绝访问 (0x5)` / `GPU process isn't usable`。
+> 这是 Electron 22 的缓存迁移问题，可改用软件渲染启动：
+>
+> ```bash
+> npm start -- --disable-gpu
+> ```
+
+## 测试
+
+```bash
+npm test
+```
+
+当前测试覆盖安装目录推断与 store 的增删改、游玩时长、损坏恢复和排序；使用 Node 内置 `assert`，不需要额外依赖。
+
 ## 打包
 
 ```bash
 npm run build
 ```
 
-产物输出到 `dist/`：
-- `Star Launcher <version>.exe` —— portable 单文件版，双击即用
-- `Star Launcher-<version>-win.zip` —— 解包版
+产物输出到 `dist/`，包含 portable 单文件版（`.exe`，双击即用）与 zip 解包版；具体文件名由 electron-builder 按版本号生成。
 
-## 已知问题
+## 数据与路径
 
-**某些 Windows 环境启动报错**：`Unable to move the cache: 拒绝访问 (0x5)` → `GPU process isn't usable. Goodbye.`
+- 游戏库 / 窗口设置：`%APPDATA%\star-launcher\data\library.json`
+- 提取的图标：`%APPDATA%\star-launcher\icons\<gameId>.png`
+- 写入采用临时文件 + 原子替换；每次写入前保留上一版 `library.json.bak`；损坏文件会被重命名为 `library.json.corrupt-<时间戳>` 并通过 `.bak` 恢复。
 
-这是 Electron 22 的 cache 迁移问题，与具体应用无关。解决方法：
+## 已知限制
 
-```bash
-npm start -- --disable-gpu
-```
-
-或在 `package.json` 的 `start` 脚本里加上 `--disable-gpu`（会使用软件渲染，性能略降但可正常启动）。
+- **仅支持 Windows**：进程检测、启动、停止依赖 `tasklist` / `taskkill`。
+- **仅支持 `.exe`**：`.bat` / `.lnk` 无法可靠监控进程，添加与启动时会被拒绝。
+- **进程跟踪基于本次启动的 PID**：启动前会快照同名进程，只跟踪本次新出现的进程；如果程序把工作交给启动前已存在的同名实例（例如单实例 Notepad），会被判定为“启动后立即退出”，不会接管已有窗口。
+- **关闭启动器会停止计时**：退出前会把已游玩时长写入记录；启动器关闭后游戏继续运行时，剩余时长不再统计（当前没有托盘常驻）。
+- **重启后不识别已运行的游戏**：运行状态只保存在内存中；启动器重启后需要重新启动游戏才能继续跟踪（重启前请先在界面里点"停止"或等待游戏退出）。
+- **软件渲染下毛玻璃开销较大**：使用 `--disable-gpu` 规避 Electron 22 的 GPU 缓存问题时，`backdrop-filter` 会转为 CPU 合成，低配机上窗口拖动/面板动画可能掉帧。
+- **无自动更新**：启动器自身没有更新通道，也没有代码签名，Windows 可能提示 SmartScreen。
+- **Electron 22 已停止维护**：升级到受支持版本需要单独回归（沙箱、backdrop-filter 性能、打包配置），未包含在本次修复中。
+- **安装目录为启发式推断**：`Binaries/Win64`、`Binaries/Win32` 等布局会自动上溯；其它布局请在设置面板中手动指定。
 
 ## License
 
-MIT
+MIT，详见 [LICENSE](LICENSE)。

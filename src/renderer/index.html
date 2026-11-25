@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' file: data:; media-src 'self' file:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data:; media-src 'self' file:; object-src 'none'; base-uri 'none'; form-action 'none';">
   <title>Star Launcher</title>
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/glass.css">
@@ -13,7 +13,7 @@
     <!-- 左侧导航栏 -->
     <aside id="sidebar">
       <div id="logo" title="Star Launcher">⭐</div>
-      <div id="game-list"></div>
+      <div id="game-list" aria-label="游戏列表"></div>
       <div id="sidebar-divider"></div>
       <button id="add-game-btn" title="添加游戏" aria-label="添加游戏">+</button>
       <button id="settings-btn" title="设置" aria-label="设置">⚙</button>
@@ -82,7 +82,7 @@
         </div>
         <div id="settings-body">
           <div id="settings-sidebar">
-            <div class="settings-category active" data-category="games">🎮 游戏管理</div>
+            <div class="settings-category active">🎮 游戏管理</div>
           </div>
           <div id="settings-resizer" title="拖拽调整宽度"></div>
           <div id="settings-content">

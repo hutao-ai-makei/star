@@ -105,6 +105,12 @@
 }
 #launch-btn:hover { transform: translateY(-2px) scale(1.02); box-shadow: 0 16px 40px rgba(20,16,48,0.42), inset 0 1px 0 #fff; }
 #launch-btn:active { transform: translateY(0) scale(0.99); }
+#launch-btn:disabled {
+  cursor: default;
+  opacity: 0.9;
+  transform: none;
+  box-shadow: 0 10px 30px rgba(20,16,48,0.35), inset 0 1px 0 #fff;
+}
 #launch-btn.running {
   background: var(--glass-dark);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);

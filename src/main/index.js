@@ -1,166 +1,304 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { getAllGames, getGameById, addGame, updateGame, removeGame, reorderGames, getSettings, updateSettings } = require('./store');
+const store = require('./store');
 const gameLauncher = require('./game-launcher');
+
+const MIN_WIDTH = 640;
+const MIN_HEIGHT = 420;
+const EXE_DIALOG_FILTERS = [{ name: '可执行文件', extensions: ['exe'] }];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let mainWindow = null;
 
+// 兜底日志：避免主进程异常完全静默（不改变默认的退出行为）
+process.on('uncaughtException', (err) => {
+  console.error('[main] uncaughtException:', err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[main] unhandledRejection:', reason);
+});
+
+// === 单实例锁：避免两个进程同时写 library.json ===
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+
+  app.whenReady()
+    .then(createWindow)
+    .catch((err) => {
+      console.error('[app] 启动失败：', err);
+      dialog.showErrorBox('Star Launcher 启动失败', String((err && err.message) || err));
+      app.quit();
+    });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+}
+
+// === 窗口状态 ===
+
+function toNumberOrNull(value) {
+  if (value == null) return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.round(num) : null;
+}
+
+/**
+ * 计算初始窗口位置：限制最小尺寸，并在多显示器变化后把窗口拉回可见区域。
+ */
+function getInitialBounds(settings) {
+  const maxWidth = 10000;
+  const width = Math.min(Math.max(toNumberOrNull(settings.windowWidth) || 900, MIN_WIDTH), maxWidth);
+  const height = Math.min(Math.max(toNumberOrNull(settings.windowHeight) || 600, MIN_HEIGHT), maxWidth);
+
+  const x = toNumberOrNull(settings.windowX);
+  const y = toNumberOrNull(settings.windowY);
+  const displays = screen.getAllDisplays().map(display => display.workArea);
+
+  const isVisible = x !== null && y !== null && displays.some(area => (
+    x + width > area.x + 40
+    && x < area.x + area.width - 40
+    && y + height > area.y + 40
+    && y < area.y + area.height - 40
+  ));
+
+  if (isVisible) return { width, height, x, y };
+
+  const primary = screen.getPrimaryDisplay().workArea;
+  const clampedWidth = Math.min(width, primary.width);
+  const clampedHeight = Math.min(height, primary.height);
+  return {
+    width: clampedWidth,
+    height: clampedHeight,
+    x: primary.x + Math.round((primary.width - clampedWidth) / 2),
+    y: primary.y + Math.round((primary.height - clampedHeight) / 2),
+  };
+}
+
+function saveWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+
+  try {
+    const isMaximized = mainWindow.isMaximized();
+    const bounds = isMaximized || mainWindow.isFullScreen()
+      ? mainWindow.getNormalBounds()
+      : mainWindow.getBounds();
+
+    store.updateSettings({
+      windowWidth: bounds.width,
+      windowHeight: bounds.height,
+      windowX: bounds.x,
+      windowY: bounds.y,
+      isMaximized,
+    });
+  } catch (err) {
+    console.error('[window] 保存窗口状态失败：', err.message);
+  }
+}
+
 function createWindow() {
-  const settings = getSettings();
+  let settings = {};
+  try {
+    settings = store.getSettings();
+  } catch (err) {
+    console.error('[window] 读取设置失败，使用默认值：', err.message);
+  }
 
   mainWindow = new BrowserWindow({
-    width: settings.windowWidth || 900,
-    height: settings.windowHeight || 600,
-    x: settings.windowX ?? undefined,
-    y: settings.windowY ?? undefined,
-    minWidth: 640,
-    minHeight: 420,
+    ...getInitialBounds(settings),
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
     icon: path.join(__dirname, '..', '..', 'resources', 'icon.png'),
     frame: false,
+    show: false,
     backgroundColor: '#E8E0F0',
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload', 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
-    }
+      sandbox: true,
+    },
   });
 
-  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
-
-  // 保存窗口状态
-  mainWindow.on('close', () => {
-    if (mainWindow) {
-      const bounds = mainWindow.getBounds();
-      updateSettings({
-        windowWidth: bounds.width,
-        windowHeight: bounds.height,
-        windowX: bounds.x,
-        windowY: bounds.y
-      });
-    }
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow) return;
+    if (settings.isMaximized) mainWindow.maximize();
+    mainWindow.show();
   });
 
+  // 不允许新窗口/页面跳转（应用不使用任何远程内容）
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+
+  // 加载失败时也显示窗口，避免出现"进程在跑但看不到窗口"
+  mainWindow.webContents.on('did-fail-load', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
+  });
+
+  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'))
+    .catch((err) => console.error('[window] 加载界面失败：', err));
+
+  mainWindow.on('close', saveWindowState);
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
-// === IPC Handlers ===
+// === 对话框辅助 ===
 
-// 窗口控制
-ipcMain.handle('minimize-window', () => { if (mainWindow) mainWindow.minimize(); });
+function showOpenDialog(options) {
+  return mainWindow
+    ? dialog.showOpenDialog(mainWindow, options)
+    : dialog.showOpenDialog(options);
+}
+
+async function pickPath(options) {
+  const result = await showOpenDialog(options);
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths[0];
+}
+
+// === IPC: 窗口控制 ===
+
+ipcMain.handle('minimize-window', () => {
+  if (mainWindow) mainWindow.minimize();
+  return { ok: true };
+});
+
 ipcMain.handle('maximize-window', () => {
-  if (!mainWindow) return;
+  if (!mainWindow) return { ok: false };
   if (mainWindow.isMaximized()) {
     mainWindow.unmaximize();
   } else {
     mainWindow.maximize();
   }
-});
-ipcMain.handle('close-window', () => { if (mainWindow) mainWindow.close(); });
-
-// 游戏库操作
-ipcMain.handle('get-games', () => getAllGames());
-ipcMain.handle('get-game', (_e, id) => getGameById(id));
-
-ipcMain.handle('add-game', async (_e, exePath) => {
-  const name = path.basename(exePath, path.extname(exePath));
-  return addGame({ name, exePath, coverPath: '' });
+  return { ok: true };
 });
 
-ipcMain.handle('update-game', (_e, id, updates) => updateGame(id, updates));
-ipcMain.handle('remove-game', (_e, id) => removeGame(id));
-ipcMain.handle('reorder-games', (_e, orderedIds) => { reorderGames(orderedIds); });
-
-// 文件选择
-ipcMain.handle('select-exe-file', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择游戏可执行文件',
-    filters: [
-      { name: '可执行文件', extensions: ['exe', 'bat', 'lnk'] }
-    ],
-    properties: ['openFile']
-  });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return result.filePaths[0];
+ipcMain.handle('close-window', () => {
+  if (mainWindow) mainWindow.close();
+  return { ok: true };
 });
 
-ipcMain.handle('select-cover-file', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择游戏图标',
-    filters: [
-      { name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'bmp', 'webp'] }
-    ],
-    properties: ['openFile']
-  });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return result.filePaths[0];
-});
+// === IPC: 游戏库 ===
 
-ipcMain.handle('select-background-file', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择游戏背景图片',
-    filters: [
-      { name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'bmp', 'webp'] }
-    ],
-    properties: ['openFile']
-  });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return result.filePaths[0];
-});
+ipcMain.handle('get-games', () => store.getAllGames());
 
-ipcMain.handle('select-video-file', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择游戏背景视频',
-    filters: [
-      { name: '视频文件', extensions: ['mp4', 'webm', 'mkv', 'avi', 'mov'] }
-    ],
-    properties: ['openFile']
-  });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return result.filePaths[0];
-});
-
-// 选择游戏文件夹
-ipcMain.handle('select-folder', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择游戏文件夹',
-    properties: ['openDirectory']
-  });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return result.filePaths[0];
-});
-
-// 选择媒体文件夹
-ipcMain.handle('select-media-dir', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择背景媒体文件夹（图片和视频）',
-    properties: ['openDirectory']
-  });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return result.filePaths[0];
-});
-
-// 在资源管理器中打开路径（安装目录）
-ipcMain.handle('open-path', async (_e, targetPath) => {
-  if (!targetPath) return { error: 'path is empty' };
-  try {
-    await shell.openPath(targetPath);
-    return { ok: true };
-  } catch (err) {
-    return { error: err.message };
+ipcMain.handle('add-game', (_event, exePath) => {
+  if (typeof exePath !== 'string' || !path.isAbsolute(exePath)) {
+    return { error: '路径无效' };
   }
+  if (path.extname(exePath).toLowerCase() !== '.exe') {
+    return { error: '请选择 .exe 可执行文件' };
+  }
+  if (!fs.existsSync(exePath)) {
+    return { error: '文件不存在：' + exePath };
+  }
+
+  const duplicate = store.getAllGames().find(
+    game => typeof game.exePath === 'string' && game.exePath.toLowerCase() === exePath.toLowerCase()
+  );
+  if (duplicate) {
+    return { error: '该游戏已添加', game: duplicate };
+  }
+
+  const name = path.basename(exePath, path.extname(exePath));
+  return store.addGame({ name, exePath, coverPath: '' });
 });
 
-// 扫描媒体目录中的图片和视频文件
-ipcMain.handle('scan-media-dir', (_e, dirPath) => {
+ipcMain.handle('update-game', (_event, id, updates) => store.updateGame(id, updates));
+
+ipcMain.handle('remove-game', (_event, id) => {
+  const removed = store.removeGame(id);
+  if (!removed) return { ok: false };
+
+  // 同步清理提取出来的图标（限制在 userData/icons 内）
+  try {
+    const iconDir = path.resolve(app.getPath('userData'), 'icons');
+    const iconPath = path.resolve(iconDir, `${id}.png`);
+    if (iconPath.startsWith(iconDir + path.sep)) {
+      fs.rmSync(iconPath, { force: true });
+    }
+  } catch (err) {
+    console.warn('[icons] 清理图标失败：', err.message);
+  }
+
+  return { ok: true };
+});
+
+ipcMain.handle('reorder-games', (_event, orderedIds) => {
+  store.reorderGames(orderedIds);
+  return { ok: true };
+});
+
+// === IPC: 文件选择 ===
+
+ipcMain.handle('select-exe-file', () => pickPath({
+  title: '选择游戏可执行文件',
+  filters: EXE_DIALOG_FILTERS,
+  properties: ['openFile'],
+}));
+
+ipcMain.handle('select-cover-file', () => pickPath({
+  title: '选择游戏图标',
+  filters: [{ name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'bmp', 'webp'] }],
+  properties: ['openFile'],
+}));
+
+ipcMain.handle('select-background-file', () => pickPath({
+  title: '选择游戏背景图片',
+  filters: [{ name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'bmp', 'webp'] }],
+  properties: ['openFile'],
+}));
+
+ipcMain.handle('select-video-file', () => pickPath({
+  title: '选择游戏背景视频',
+  filters: [{ name: '视频文件', extensions: ['mp4', 'webm', 'mkv', 'avi', 'mov'] }],
+  properties: ['openFile'],
+}));
+
+ipcMain.handle('select-folder', () => pickPath({
+  title: '选择游戏文件夹',
+  properties: ['openDirectory'],
+}));
+
+ipcMain.handle('select-media-dir', () => pickPath({
+  title: '选择背景媒体文件夹（图片和视频）',
+  properties: ['openDirectory'],
+}));
+
+// === IPC: 路径 / 扫描 ===
+
+ipcMain.handle('open-path', async (_event, targetPath) => {
+  if (typeof targetPath !== 'string' || !targetPath || !path.isAbsolute(targetPath)) {
+    return { error: '路径无效' };
+  }
+
+  // shell.openPath 通过 resolve 返回错误字符串（不抛异常）
+  const openError = await shell.openPath(targetPath);
+  return openError ? { error: openError } : { ok: true };
+});
+
+ipcMain.handle('scan-media-dir', async (_event, dirPath) => {
+  if (typeof dirPath !== 'string' || !dirPath) return { error: '路径无效' };
+
   const IMG_EXTS = new Set(['.jpg', '.jpeg', '.png', '.bmp', '.webp', '.gif']);
   const VID_EXTS = new Set(['.mp4', '.webm', '.mkv', '.avi', '.mov']);
-  const files = [];
+
   try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    const files = [];
+
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const ext = path.extname(entry.name).toLowerCase();
@@ -170,77 +308,89 @@ ipcMain.handle('scan-media-dir', (_e, dirPath) => {
         files.push({ path: path.join(dirPath, entry.name), type: 'video' });
       }
     }
-    // 按文件名排序
+
     files.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN'));
-  } catch (e) {
-    return { error: e.message };
+    return { files };
+  } catch (err) {
+    return { error: err.message };
   }
-  return { files };
 });
 
-// 扫描文件夹中的 exe 文件（顶层 + 一层子目录）
-ipcMain.handle('scan-folder-exe', (_e, folderPath) => {
+ipcMain.handle('scan-folder-exe', async (_event, folderPath) => {
+  if (typeof folderPath !== 'string' || !path.isAbsolute(folderPath)) {
+    return { error: '路径无效' };
+  }
+
   const exes = [];
+
   try {
-    // 扫描顶层
-    const topFiles = fs.readdirSync(folderPath, { withFileTypes: true });
-    for (const entry of topFiles) {
+    const entries = await fs.promises.readdir(folderPath, { withFileTypes: true });
+
+    for (const entry of entries) {
       if (entry.isFile() && entry.name.toLowerCase().endsWith('.exe')) {
         exes.push(path.join(folderPath, entry.name));
       }
     }
-    // 扫描一层子目录
-    for (const entry of topFiles) {
-      if (entry.isDirectory()) {
+
+    // 分批扫描一层子目录，避免超大目录同时打开过多句柄
+    const subDirs = entries.filter(entry => entry.isDirectory());
+    for (let i = 0; i < subDirs.length; i += 8) {
+      await Promise.all(subDirs.slice(i, i + 8).map(async (entry) => {
         const subDir = path.join(folderPath, entry.name);
         try {
-          const subFiles = fs.readdirSync(subDir, { withFileTypes: true });
-          for (const subEntry of subFiles) {
+          const subEntries = await fs.promises.readdir(subDir, { withFileTypes: true });
+          for (const subEntry of subEntries) {
             if (subEntry.isFile() && subEntry.name.toLowerCase().endsWith('.exe')) {
               exes.push(path.join(subDir, subEntry.name));
             }
           }
-        } catch (_) { /* 跳过无法读取的子目录 */ }
-      }
+        } catch (_) {
+          // 跳过无法读取的子目录
+        }
+      }));
     }
-  } catch (e) {
-    return { error: e.message };
+
+    exes.sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    return { exes };
+  } catch (err) {
+    return { error: err.message };
   }
-  return { exes };
 });
 
-// 提取 exe 图标
-ipcMain.handle('extract-exe-icon', async (_e, gameId, exePath) => {
+// === IPC: 图标 ===
+
+ipcMain.handle('extract-exe-icon', async (_event, gameId, exePath) => {
   try {
+    if (typeof gameId !== 'string' || !UUID_RE.test(gameId)) return null;
+    if (typeof exePath !== 'string' || !fs.existsSync(exePath)) return null;
+
     const iconDir = path.join(app.getPath('userData'), 'icons');
-    if (!fs.existsSync(iconDir)) {
-      fs.mkdirSync(iconDir, { recursive: true });
-    }
-    const nativeImage = await app.getFileIcon(exePath, { size: 'large' });
+    await fs.promises.mkdir(iconDir, { recursive: true });
+
+    const image = await app.getFileIcon(exePath, { size: 'large' });
+    if (!image || image.isEmpty()) return null;
+
     const pngPath = path.join(iconDir, `${gameId}.png`);
-    fs.writeFileSync(pngPath, nativeImage.toPNG());
+    await fs.promises.writeFile(pngPath, image.toPNG());
     return pngPath;
   } catch (err) {
-    console.error('提取图标失败:', exePath, err.message);
+    console.error('[icons] 提取图标失败：', exePath, err.message);
     return null;
   }
 });
 
-// 设置
-ipcMain.handle('get-settings', () => getSettings());
-ipcMain.handle('update-settings', (_e, updates) => updateSettings(updates));
+// === IPC: 启动 / 停止 ===
 
-// 游戏启动
-ipcMain.handle('launch-game', (_e, id) => gameLauncher.launch(id, mainWindow));
+ipcMain.handle('launch-game', (_event, id) => gameLauncher.launch(id, mainWindow));
+ipcMain.handle('stop-game', (_event, id) => gameLauncher.stop(id));
 
-app.whenReady().then(createWindow);
+// === 生命周期 ===
+
+app.on('before-quit', () => {
+  // 退出前结算仍在运行的游戏时长（之后无法继续跟踪）
+  gameLauncher.finalizeAll();
+});
 
 app.on('window-all-closed', () => {
   app.quit();
-});
-
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
 });
