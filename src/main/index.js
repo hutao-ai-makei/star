@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const store = require('./store');
 const gameLauncher = require('./game-launcher');
+const logger = require('./logger');
 
 const MIN_WIDTH = 640;
 const MIN_HEIGHT = 420;
@@ -13,19 +14,23 @@ let mainWindow = null;
 
 // 兜底日志：避免主进程异常完全静默（不改变默认的退出行为）
 process.on('uncaughtException', (err) => {
-  console.error('[main] uncaughtException:', err);
+  logger.error('app', 'uncaughtException（未捕获异常）', err);
 });
 process.on('unhandledRejection', (reason) => {
-  console.error('[main] unhandledRejection:', reason);
+  logger.error('app', 'unhandledRejection（未处理的 Promise 拒绝）', reason);
 });
 
 // === 单实例锁：避免两个进程同时写 library.json ===
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
+  logger.info('app', '检测到已有实例在运行，本实例退出');
   app.quit();
 } else {
+  logger.info('app', `Star Launcher 启动，PID=${process.pid}`);
+
   app.on('second-instance', () => {
+    logger.info('app', '收到第二实例启动请求，聚焦已有窗口');
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -33,9 +38,13 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady()
-    .then(createWindow)
+    .then(() => {
+      logger.info('app', '应用就绪，开始创建窗口');
+      logger.pruneOldLogs();
+      return createWindow();
+    })
     .catch((err) => {
-      console.error('[app] 启动失败：', err);
+      logger.error('app', '启动失败', err);
       dialog.showErrorBox('Star Launcher 启动失败', String((err && err.message) || err));
       app.quit();
     });
@@ -102,7 +111,7 @@ function saveWindowState() {
       isMaximized,
     });
   } catch (err) {
-    console.error('[window] 保存窗口状态失败：', err.message);
+    logger.error('window', '保存窗口状态失败', err);
   }
 }
 
@@ -111,8 +120,13 @@ function createWindow() {
   try {
     settings = store.getSettings();
   } catch (err) {
-    console.error('[window] 读取设置失败，使用默认值：', err.message);
+    logger.error('window', '读取设置失败，使用默认值', err);
   }
+
+  logger.info('window', '创建主窗口', {
+    width: settings.windowWidth,
+    height: settings.windowHeight,
+  });
 
   mainWindow = new BrowserWindow({
     ...getInitialBounds(settings),
@@ -134,6 +148,7 @@ function createWindow() {
     if (!mainWindow) return;
     if (settings.isMaximized) mainWindow.maximize();
     mainWindow.show();
+    logger.info('window', '窗口就绪并显示');
   });
 
   // 不允许新窗口/页面跳转（应用不使用任何远程内容）
@@ -141,16 +156,21 @@ function createWindow() {
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
 
   // 加载失败时也显示窗口，避免出现"进程在跑但看不到窗口"
-  mainWindow.webContents.on('did-fail-load', () => {
+  mainWindow.webContents.on('did-fail-load', (_event, code, desc) => {
+    logger.error('window', `界面加载失败（code=${code}）`, desc);
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
   });
 
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'))
-    .catch((err) => console.error('[window] 加载界面失败：', err));
+    .catch((err) => logger.error('window', '加载界面失败', err));
 
-  mainWindow.on('close', saveWindowState);
+  mainWindow.on('close', () => {
+    logger.info('window', '窗口关闭，保存窗口状态');
+    saveWindowState();
+  });
   mainWindow.on('closed', () => {
     mainWindow = null;
+    logger.info('window', '窗口已销毁');
   });
 }
 
@@ -209,18 +229,30 @@ ipcMain.handle('add-game', (_event, exePath) => {
     game => typeof game.exePath === 'string' && game.exePath.toLowerCase() === exePath.toLowerCase()
   );
   if (duplicate) {
+    logger.warn('ipc', '重复添加游戏，已拒绝', { name: duplicate.name, exePath });
     return { error: '该游戏已添加', game: duplicate };
   }
 
   const name = path.basename(exePath, path.extname(exePath));
-  return store.addGame({ name, exePath, coverPath: '' });
+  const added = store.addGame({ name, exePath, coverPath: '' });
+  logger.info('ipc', '添加游戏', { id: added.id, name: added.name, exePath });
+  return added;
 });
 
-ipcMain.handle('update-game', (_event, id, updates) => store.updateGame(id, updates));
+ipcMain.handle('update-game', (_event, id, updates) => {
+  const updated = store.updateGame(id, updates);
+  if (updated) logger.info('ipc', '更新游戏', { id, keys: Object.keys(updates || {}) });
+  else logger.warn('ipc', '更新游戏失败（id 不存在）', id);
+  return updated;
+});
 
 ipcMain.handle('remove-game', (_event, id) => {
   const removed = store.removeGame(id);
-  if (!removed) return { ok: false };
+  if (!removed) {
+    logger.warn('ipc', '删除游戏失败（id 不存在）', id);
+    return { ok: false };
+  }
+  logger.info('ipc', '删除游戏', { id, name: removed.name });
 
   // 同步清理提取出来的图标（限制在 userData/icons 内）
   try {
@@ -230,7 +262,7 @@ ipcMain.handle('remove-game', (_event, id) => {
       fs.rmSync(iconPath, { force: true });
     }
   } catch (err) {
-    console.warn('[icons] 清理图标失败：', err.message);
+    logger.warn('icons', '清理图标失败', err);
   }
 
   return { ok: true };
@@ -238,6 +270,7 @@ ipcMain.handle('remove-game', (_event, id) => {
 
 ipcMain.handle('reorder-games', (_event, orderedIds) => {
   store.reorderGames(orderedIds);
+  logger.info('ipc', '重新排序游戏', { count: Array.isArray(orderedIds) ? orderedIds.length : 0 });
   return { ok: true };
 });
 
@@ -374,7 +407,7 @@ ipcMain.handle('extract-exe-icon', async (_event, gameId, exePath) => {
     await fs.promises.writeFile(pngPath, image.toPNG());
     return pngPath;
   } catch (err) {
-    console.error('[icons] 提取图标失败：', exePath, err.message);
+    logger.error('icons', '提取图标失败', exePath, err);
     return null;
   }
 });
@@ -384,13 +417,24 @@ ipcMain.handle('extract-exe-icon', async (_event, gameId, exePath) => {
 ipcMain.handle('launch-game', (_event, id) => gameLauncher.launch(id, mainWindow));
 ipcMain.handle('stop-game', (_event, id) => gameLauncher.stop(id));
 
+// === IPC: 渲染层日志上报 ===
+
+ipcMain.handle('renderer-log', (_event, level, module, message) => {
+  const safeLevel = ['debug', 'info', 'warn', 'error'].includes(level) ? level : 'info';
+  const safeModule = typeof module === 'string' && module ? module.slice(0, 64) : 'renderer';
+  logger[safeLevel](safeModule, message);
+  return { ok: true };
+});
+
 // === 生命周期 ===
 
 app.on('before-quit', () => {
   // 退出前结算仍在运行的游戏时长（之后无法继续跟踪）
+  logger.info('app', '应用即将退出，结算运行中的游戏');
   gameLauncher.finalizeAll();
 });
 
 app.on('window-all-closed', () => {
+  logger.info('app', '所有窗口已关闭，退出应用');
   app.quit();
 });

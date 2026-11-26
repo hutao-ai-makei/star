@@ -7,12 +7,20 @@ const runningIds = new Set();
 let launching = false;
 let stopping = false;
 
-// 渲染层兜底日志：异常不再完全静默
+// 渲染层兜底日志：异常上报到主进程统一落盘，同时保留控制台输出便于调试
 window.addEventListener('error', (event) => {
-  console.error('[renderer] error:', event.error || event.message);
+  const err = event.error || event.message;
+  console.error('[renderer] error:', err);
+  try {
+    window.electronAPI.reportLog('error', 'renderer', '未捕获异常', err).catch(() => {});
+  } catch (_) { /* ignore */ }
 });
 window.addEventListener('unhandledrejection', (event) => {
-  console.error('[renderer] unhandledRejection:', event.reason);
+  const reason = event.reason;
+  console.error('[renderer] unhandledRejection:', reason);
+  try {
+    window.electronAPI.reportLog('error', 'renderer', '未处理的 Promise 拒绝', reason).catch(() => {});
+  } catch (_) { /* ignore */ }
 });
 
 // === DOM refs ===

@@ -33,6 +33,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 在资源管理器中打开路径
   openPath: (targetPath) => ipcRenderer.invoke('open-path', targetPath),
 
+  // 渲染层日志上报（异常 / 关键信息统一落盘到主进程日志）
+  reportLog: (level, module, message) => ipcRenderer.invoke('renderer-log', level, module, message),
+
   // 事件监听（均返回 unsubscribe 函数，避免重复注册导致监听器累积）
   onGameExited: (callback) => {
     const listener = (_event, data) => callback(data);

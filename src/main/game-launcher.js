@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const { shell } = require('electron');
 const { getGameById, recordPlaytime } = require('./store');
+const logger = require('./logger');
 
 const execFileAsync = promisify(execFile);
 
@@ -149,10 +150,11 @@ function finalizeSession(id, entry, mainWindow) {
       const updated = recordPlaytime(id, durationSec);
       totalPlayTime = updated ? updated.totalPlayTime : null;
     } catch (err) {
-      console.error('[launcher] 记录游玩时长失败：', err.message);
+      logger.error('launcher', '记录游玩时长失败', id, err);
     }
   }
 
+  logger.info('launcher', '游戏会话结束', { id, durationMs, totalPlayTime });
   sendToWindow(mainWindow, 'game-exited', { id, durationMs, totalPlayTime });
 }
 
@@ -182,14 +184,22 @@ function watchExit(id, mainWindow) {
 
 async function launchInternal(id, mainWindow) {
   const game = getGameById(id);
-  if (!game) return { success: false, error: '游戏不存在' };
-  if (runningGames.has(id)) return { success: false, error: '游戏已在运行中' };
+  if (!game) {
+    logger.warn('launcher', '启动失败：游戏不存在', id);
+    return { success: false, error: '游戏不存在' };
+  }
+  if (runningGames.has(id)) {
+    logger.warn('launcher', '启动被拒绝：游戏已在运行中', id);
+    return { success: false, error: '游戏已在运行中' };
+  }
 
   const exePath = game.exePath || '';
   if (path.extname(exePath).toLowerCase() !== '.exe') {
+    logger.warn('launcher', '启动被拒绝：非 .exe 文件', exePath);
     return { success: false, error: '只支持启动 .exe 可执行文件' };
   }
   if (!fs.existsSync(exePath)) {
+    logger.warn('launcher', '启动失败：可执行文件不存在', exePath);
     return { success: false, error: '找不到可执行文件：' + exePath };
   }
 
@@ -201,24 +211,31 @@ async function launchInternal(id, mainWindow) {
   const entry = { exeName, pid: null, startTime, pending: true, exitTimer: null };
   runningGames.set(id, entry);
 
+  logger.info('launcher', '开始启动游戏', { id, name: game.name, exePath });
+
   try {
     // 启动前快照：同名进程（例如用户已经开着的 Notepad）不能算作本次启动
     const baselinePids = new Set((await listProcesses(exeName)).map(proc => proc.pid));
 
     try {
       entry.pid = await spawnDetached(exePath, cwd);
+      logger.info('launcher', '进程已启动（CreateProcess）', { id, pid: entry.pid });
     } catch (spawnErr) {
       // 直接 CreateProcess 失败（常见于需要 UAC 提权或外壳启动的游戏）时退回 ShellExecute
+      logger.warn('launcher', 'CreateProcess 失败，回退 ShellExecute', id, spawnErr);
       const openError = await shell.openPath(exePath);
       if (openError) {
         runningGames.delete(id);
+        logger.error('launcher', 'ShellExecute 启动失败', id, openError);
         return { success: false, error: '启动失败：' + openError };
       }
+      logger.info('launcher', '已通过 ShellExecute 启动', id);
     }
 
     const proc = await waitForTrackedProcess(exeName, entry.pid, baselinePids);
     if (!proc) {
       runningGames.delete(id);
+      logger.warn('launcher', '游戏启动后立即退出（未能跟踪到进程）', id);
       return { success: false, error: '游戏启动后立即退出（可能需要通过游戏平台启动）' };
     }
 
@@ -226,12 +243,14 @@ async function launchInternal(id, mainWindow) {
     // 以实际跟踪到的 pid 为准（兼容启动器把工作交给子进程的情况）
     entry.pid = proc.pid;
 
+    logger.info('launcher', '已跟踪到游戏进程', { id, pid: proc.pid, name: proc.name });
     sendToWindow(mainWindow, 'game-running', { id, startTime });
     watchExit(id, mainWindow);
 
     return { success: true, id };
   } catch (err) {
     runningGames.delete(id);
+    logger.error('launcher', '启动过程发生异常', id, err);
     return { success: false, error: err.message || String(err) };
   }
 }
@@ -256,18 +275,27 @@ async function launch(id, mainWindow) {
  */
 async function stop(id) {
   const entry = runningGames.get(id);
-  if (!entry) return { success: false, error: '游戏未在运行' };
-  if (entry.pending) return { success: false, error: '游戏正在启动，请稍候' };
+  if (!entry) {
+    logger.warn('launcher', '停止失败：游戏未在运行', id);
+    return { success: false, error: '游戏未在运行' };
+  }
+  if (entry.pending) {
+    logger.warn('launcher', '停止被拒绝：游戏仍在启动中', id);
+    return { success: false, error: '游戏正在启动，请稍候' };
+  }
 
   const args = entry.pid
     ? ['/PID', String(entry.pid), '/T', '/F']
     : ['/IM', entry.exeName, '/F'];
+
+  logger.info('launcher', '停止游戏', { id, pid: entry.pid, exeName: entry.exeName });
 
   try {
     await execFileAsync('taskkill', args, { timeout: TASKKILL_TIMEOUT_MS, windowsHide: true });
     return { success: true };
   } catch (err) {
     const detail = err && (err.stderr || err.message) ? String(err.stderr || err.message).trim() : '未知错误';
+    logger.warn('launcher', '停止游戏失败', id, detail);
     return { success: false, error: '停止失败：' + detail };
   }
 }
@@ -277,6 +305,10 @@ async function stop(id) {
  * 说明：启动器退出后无法继续跟踪游戏，剩余时长不会被记录。
  */
 function finalizeAll() {
+  const activeCount = runningGames.size;
+  if (activeCount > 0) {
+    logger.info('launcher', `应用退出，结算 ${activeCount} 个运行中的游戏会话`);
+  }
   for (const [id, entry] of runningGames.entries()) {
     if (entry.exitTimer) clearInterval(entry.exitTimer);
     entry.exitTimer = null;

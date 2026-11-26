@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { app } = require('electron');
 const { inferInstallDir } = require('./path-utils');
+const logger = require('./logger');
 
 const DEFAULT_SETTINGS = Object.freeze({
   windowWidth: 900,
@@ -75,9 +76,9 @@ function normalizeData(raw) {
 function quarantine(file) {
   try {
     fs.renameSync(file, `${file}.corrupt-${Date.now()}`);
-    console.error(`[store] 已隔离损坏的数据文件：${file}`);
+    logger.error('store', '已隔离损坏的数据文件', file);
   } catch (err) {
-    console.error(`[store] 隔离损坏文件失败：${file}`, err.message);
+    logger.error('store', '隔离损坏文件失败', file, err);
   }
 }
 
@@ -94,11 +95,12 @@ function readData() {
       const parsed = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
       return normalizeData(parsed);
     } catch (err) {
-      console.error(`[store] 读取 ${candidate} 失败：${err.message}`);
+      logger.error('store', `读取数据文件失败：${candidate}`, err);
       if (candidate === file) quarantine(file);
     }
   }
 
+  logger.warn('store', '数据文件缺失或不可用，重建空库', file);
   const fresh = createDefaultData();
   writeData(fresh);
   return fresh;
@@ -121,12 +123,13 @@ function writeData(data) {
       fs.copyFileSync(file, `${file}.bak`);
     }
   } catch (err) {
-    console.warn('[store] 旧数据不可用，跳过备份：', err.message);
+    logger.warn('store', '旧数据不可用，跳过备份', err);
   }
   try {
     fs.renameSync(tmp, file);
   } catch (err) {
     // 极端情况（杀软/索引器占用）下 rename 可能失败，退回覆盖写
+    logger.warn('store', '原子替换失败，回退为覆盖写', err);
     fs.writeFileSync(file, json, 'utf-8');
     try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore */ }
   }
@@ -179,6 +182,7 @@ function addGame({ name, exePath, coverPath }) {
   };
   data.games.push(newGame);
   writeData(data);
+  logger.info('store', '新增游戏记录', { id: newGame.id, name: newGame.name, sortOrder: newGame.sortOrder });
   return newGame;
 }
 
@@ -209,6 +213,7 @@ function removeGame(id) {
 
   const [removed] = data.games.splice(index, 1);
   writeData(data);
+  logger.info('store', '移除游戏记录', { id, name: removed.name });
   return removed;
 }
 
@@ -221,6 +226,7 @@ function reorderGames(orderedIds) {
     if (game) game.sortOrder = idx;
   });
   writeData(data);
+  logger.info('store', '持久化游戏排序', { count: orderedIds.length });
 }
 
 /**
@@ -238,6 +244,7 @@ function recordPlaytime(id, seconds) {
   game.lastPlayedAt = new Date().toISOString();
   game.totalPlayTime = (Number(game.totalPlayTime) || 0) + safeSeconds;
   writeData(data);
+  logger.info('store', '记录游玩时长', { id, seconds: safeSeconds, totalPlayTime: game.totalPlayTime });
   return game;
 }
 
