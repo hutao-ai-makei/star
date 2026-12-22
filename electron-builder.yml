@@ -9,6 +9,8 @@ files:
   - resources/**/*
   - package.json
 win:
+  # 产物名不能含空格：构建环境里的 7za 包装脚本会按空格拆参数，导致 zip 静默失败
+  artifactName: Star-Launcher-${version}-${arch}.${ext}
   target:
     - target: portable
       arch:
