@@ -439,3 +439,28 @@ body::after {
   transition: background 0.15s, color 0.15s, transform 0.15s;
 }
 .s-quick-btn:hover { background: rgba(102, 126, 234, 0.12); color: var(--accent); transform: translateY(-1px); }
+
+/* ============================================================
+   软件渲染降级（no-gpu）：移除 backdrop-filter，改用纯色背景
+   说明：Electron 22 在部分机器上需 --disable-gpu 规避 GPU 缓存 bug，
+   此时毛玻璃由 CPU 逐像素模糊，打开设置面板会明显卡顿。
+   主进程检测到软件渲染后注入 no-gpu class，这里降级视觉换取流畅。
+   ============================================================ */
+.no-gpu #settings-overlay {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(45, 43, 85, 0.42);
+}
+.no-gpu #settings-panel {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(248, 248, 255, 0.97);
+}
+/* 小尺寸毛玻璃元素一并降级（开销小，但统一避免软件渲染下的持续采样） */
+.no-gpu .status-chip,
+.no-gpu .action-btn,
+.no-gpu #launch-btn.running {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+

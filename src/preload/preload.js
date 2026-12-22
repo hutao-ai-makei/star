@@ -1,6 +1,12 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// 主进程通过 additionalArguments 注入的运行时标志
+const isSoftwareRendering = process.argv.includes('--star-software-rendering');
+
 contextBridge.exposeInMainWorld('electronAPI', {
+  // 运行时信息
+  isSoftwareRendering,
+
   // 游戏库操作
   getGames: () => ipcRenderer.invoke('get-games'),
   addGame: (exePath) => ipcRenderer.invoke('add-game', exePath),

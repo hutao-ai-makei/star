@@ -10,6 +10,10 @@ const MIN_HEIGHT = 420;
 const EXE_DIALOG_FILTERS = [{ name: '可执行文件', extensions: ['exe'] }];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// 软件渲染标记：--disable-gpu 下 backdrop-filter 毛玻璃开销极大（打开设置面板会卡顿），
+// 通过 additionalArguments 告知渲染层降级为纯色背景。
+const isSoftwareRendering = process.argv.some((arg) => arg.startsWith('--disable-gpu'));
+
 let mainWindow = null;
 
 // 兜底日志：避免主进程异常完全静默（不改变默认的退出行为）
@@ -28,6 +32,9 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   logger.info('app', `Star Launcher 启动，PID=${process.pid}`);
+  if (isSoftwareRendering) {
+    logger.warn('app', '检测到软件渲染（--disable-gpu），渲染层将降级毛玻璃效果以提升流畅度');
+  }
 
   app.on('second-instance', () => {
     logger.info('app', '收到第二实例启动请求，聚焦已有窗口');
@@ -141,6 +148,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      additionalArguments: isSoftwareRendering ? ['--star-software-rendering'] : [],
     },
   });
 

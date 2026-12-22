@@ -8,12 +8,17 @@ const logger = require('./logger');
 
 const execFileAsync = promisify(execFile);
 
-const START_POLL_INTERVAL_MS = 1000;
+// 轮询间隔允许通过环境变量覆盖（测试/调试时加速），默认 1000ms
+const START_POLL_INTERVAL_MS = Number(process.env.STAR_POLL_INTERVAL_MS) || 1000;
 const START_POLL_ATTEMPTS = 10;
 const RUNNING_POLL_INTERVAL_MS = 5000;
 const TASKLIST_TIMEOUT_MS = 3000;
 const TASKKILL_TIMEOUT_MS = 5000;
 const MIN_SESSION_MS = 2000;
+
+// Java 代理进程：HMCL 等 Java 启动器的 exe 只是引导进程，启动后拉起 javaw/java 运行
+// 实际程序并可能自行退出。进程跟踪需把这些一并纳入，否则会把"引导进程秒退"误判成"启动失败"。
+const JAVA_PROXY_NAMES = ['javaw.exe', 'java.exe'];
 
 // gameId -> { exeName, pid, startTime, pending, exitTimer }
 const runningGames = new Map();
@@ -90,26 +95,30 @@ async function isPidRunning(pid) {
 
 /**
  * 等待本次启动对应的进程出现。
- * - 优先认 spawn 得到的 pid；
- * - 其次认启动前快照里不存在的新 pid（兼容 launcher 交接）；
+ * - 优先认 spawn 得到的 pid（只要它仍存活，不依赖镜像名，最精确）；
+ * - 其次在跟踪名单（exe 名 + Java 代理进程）里找启动前快照不存在的新进程
+ *   （兼容 HMCL 等引导型启动器：exe 拉起 javaw/java 后自行退出）；
  * - 启动前就已存在的同名进程不会被误认。
- * @param {string} exeName
+ * @param {string[]} trackedNames
  * @param {number|null} spawnedPid
  * @param {Set<number>} baselinePids
  * @returns {Promise<{name:string,pid:number}|null>}
  */
-async function waitForTrackedProcess(exeName, spawnedPid, baselinePids) {
+async function waitForTrackedProcess(trackedNames, spawnedPid, baselinePids) {
   for (let attempt = 0; attempt < START_POLL_ATTEMPTS; attempt++) {
     await sleep(START_POLL_INTERVAL_MS);
 
-    const processes = await listProcesses(exeName);
-    if (spawnedPid) {
-      const spawned = processes.find((proc) => proc.pid === spawnedPid);
-      if (spawned) return spawned;
+    // 1) spawn 的 pid 仍存活 → 直接认它（不依赖镜像名，避免 exe 改名/符号链接误判）
+    if (spawnedPid && (await isPidRunning(spawnedPid))) {
+      return { name: trackedNames[0], pid: spawnedPid };
     }
 
-    const fresh = processes.find((proc) => !baselinePids.has(proc.pid));
-    if (fresh) return fresh;
+    // 2) 否则在跟踪名单里找启动前快照之外的新进程
+    for (const name of trackedNames) {
+      const processes = await listProcesses(name);
+      const fresh = processes.find((proc) => !baselinePids.has(proc.pid));
+      if (fresh) return fresh;
+    }
   }
 
   return null;
@@ -214,8 +223,16 @@ async function launchInternal(id, mainWindow) {
   logger.info('launcher', '开始启动游戏', { id, name: game.name, exePath });
 
   try {
-    // 启动前快照：同名进程（例如用户已经开着的 Notepad）不能算作本次启动
-    const baselinePids = new Set((await listProcesses(exeName)).map(proc => proc.pid));
+    // 跟踪名单：exe 本身 + Java 代理进程（兼容 HMCL 等引导型启动器）
+    const trackedNames = [...new Set([exeName, ...JAVA_PROXY_NAMES])];
+
+    // 启动前快照：采集跟踪名单里的现有 pid，避免把用户已开着的同名/Java 进程误认成本次启动
+    const baselinePids = new Set();
+    for (const name of trackedNames) {
+      for (const proc of await listProcesses(name)) {
+        baselinePids.add(proc.pid);
+      }
+    }
 
     try {
       entry.pid = await spawnDetached(exePath, cwd);
@@ -232,11 +249,14 @@ async function launchInternal(id, mainWindow) {
       logger.info('launcher', '已通过 ShellExecute 启动', id);
     }
 
-    const proc = await waitForTrackedProcess(exeName, entry.pid, baselinePids);
+    const proc = await waitForTrackedProcess(trackedNames, entry.pid, baselinePids);
     if (!proc) {
       runningGames.delete(id);
-      logger.warn('launcher', '游戏启动后立即退出（未能跟踪到进程）', id);
-      return { success: false, error: '游戏启动后立即退出（可能需要通过游戏平台启动）' };
+      // 启动动作本身已成功（spawn 或 openPath 均未报错），只是跟踪不到进程。
+      // 引导型启动器（如 HMCL）会拉起子进程后自行退出，属正常现象，不再误报"启动失败"。
+      // 代价：无法做退出检测与时长统计，但比把"已成功启动"误报成失败更合理。
+      logger.warn('launcher', '启动动作成功但未跟踪到进程，按成功处理（不做退出跟踪）', id, { exeName });
+      return { success: true, id, tracked: false };
     }
 
     entry.pending = false;
@@ -317,4 +337,10 @@ function finalizeAll() {
   runningGames.clear();
 }
 
-module.exports = { launch, stop, finalizeAll };
+module.exports = {
+  launch,
+  stop,
+  finalizeAll,
+  // 测试专用出口（生产环境无副作用），供 test/game-launcher.test.js 注入 mock 后断言
+  _test: { waitForTrackedProcess, listProcesses, isPidRunning, getExeName },
+};

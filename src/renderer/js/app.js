@@ -2,6 +2,15 @@
 let games = [];
 let selectedGameId = null;
 
+// 软件渲染下尽早降级毛玻璃（backdrop-filter 在 CPU 渲染下开销极大），
+// 避免打开设置面板时卡顿。置于最前，确保 CSS 从一开始就应用降级样式。
+if (window.electronAPI && window.electronAPI.isSoftwareRendering) {
+  document.documentElement.classList.add('no-gpu');
+  try {
+    window.electronAPI.reportLog('warn', 'renderer', '已应用软件渲染降级（no-gpu），毛玻璃已关闭').catch(() => {});
+  } catch (_) { /* ignore */ }
+}
+
 // 正在运行的游戏 id 集合（由主进程事件维护，切换游戏时按选中项渲染按钮）
 const runningIds = new Set();
 let launching = false;
@@ -205,7 +214,13 @@ async function doLaunch(gameId) {
   try {
     const result = await window.electronAPI.launchGame(gameId);
     if (result && result.success) {
-      runningIds.add(gameId);
+      if (result.tracked === false) {
+        // 已启动但无法跟踪运行状态（引导型启动器，如 HMCL 拉起的 Java 进程）。
+        // 不加入 runningIds，否则按钮会永久停在"停止"且无法自动恢复。
+        console.warn('游戏已启动，但无法自动跟踪运行状态');
+      } else {
+        runningIds.add(gameId);
+      }
     } else {
       alert('启动失败：' + ((result && result.error) || '未知错误'));
     }

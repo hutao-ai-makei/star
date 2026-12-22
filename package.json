@@ -1,6 +1,6 @@
 {
   "name": "star-launcher",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "第三方游戏启动器 - 极简玻璃拟态风格",
   "main": "src/main/index.js",
   "author": "Star Launcher contributors",
@@ -19,7 +19,7 @@
   "scripts": {
     "start": "electron .",
     "build": "electron-builder",
-    "test": "node test/path-utils.test.js && node test/store.test.js"
+    "test": "node test/path-utils.test.js && node test/store.test.js && node test/game-launcher.test.js"
   },
   "devDependencies": {
     "electron": "^22.0.0",
